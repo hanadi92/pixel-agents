@@ -1,0 +1,207 @@
+# Keeps this fork current with pixel-agents-hq/pixel-agents.
+#
+# 1. mirror-main:  fast-forwards `main` to upstream `main`. `main` must never
+#                  hold commits of our own; if it does, the job fails loudly.
+# 2. sync-product: merges upstream `main` into a `sync/upstream-<date>` branch
+#                  cut from `product`, runs the checks, and opens a pull request
+#                  into `product`. Conflicts open an issue instead.
+#
+# Scheduled workflows only run from the repository's DEFAULT branch, so make
+# `product` the default branch (Settings > General > Default branch).
+#
+# Upstream changes to .github/workflows/ can only be pushed with a token that has
+# the `workflow` scope. Add a fine-grained token (Contents, Pull requests, Issues
+# and Workflows: read and write on this repo) as the secret SYNC_TOKEN; without it
+# the default GITHUB_TOKEN is used and such syncs fail with a clear error.
+
+name: Upstream Sync
+
+on:
+  schedule:
+    - cron: '17 5 * * 1' # Mondays 05:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: upstream-sync
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: pixel-agents-hq/pixel-agents
+  UPSTREAM_BRANCH: main
+  MIRROR_BRANCH: main
+  PRODUCT_BRANCH: product
+
+jobs:
+  mirror-main:
+    name: Mirror upstream into main
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ env.MIRROR_BRANCH }}
+          fetch-depth: 0
+          token: ${{ secrets.SYNC_TOKEN || github.token }}
+
+      - name: Fast-forward main to upstream
+        shell: bash
+        run: |
+          set -euo pipefail
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
+          git fetch --no-tags upstream "${UPSTREAM_BRANCH}"
+          if [ "$(git rev-parse HEAD)" = "$(git rev-parse "upstream/${UPSTREAM_BRANCH}")" ]; then
+            echo "main is already identical to upstream."
+            exit 0
+          fi
+          if ! git merge-base --is-ancestor HEAD "upstream/${UPSTREAM_BRANCH}"; then
+            echo "::error::'${MIRROR_BRANCH}' has commits that are not in upstream. Keep our work on '${PRODUCT_BRANCH}' and reset '${MIRROR_BRANCH}' to upstream."
+            exit 1
+          fi
+          git push origin "upstream/${UPSTREAM_BRANCH}:refs/heads/${MIRROR_BRANCH}"
+          echo "Fast-forwarded ${MIRROR_BRANCH} to $(git rev-parse --short "upstream/${UPSTREAM_BRANCH}")."
+
+  sync-product:
+    name: Merge upstream into product
+    needs: mirror-main
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ secrets.SYNC_TOKEN || github.token }}
+    steps:
+      - name: Checkout product
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ env.PRODUCT_BRANCH }}
+          fetch-depth: 0
+          token: ${{ secrets.SYNC_TOKEN || github.token }}
+
+      - name: Merge upstream
+        id: merge
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
+          git fetch --no-tags upstream "${UPSTREAM_BRANCH}"
+
+          if git merge-base --is-ancestor "upstream/${UPSTREAM_BRANCH}" HEAD; then
+            echo "Nothing new upstream."
+            echo "status=up-to-date" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          upstream_sha="$(git rev-parse --short "upstream/${UPSTREAM_BRANCH}")"
+          branch="sync/upstream-$(date -u +%Y-%m-%d)-${upstream_sha}"
+          echo "branch=${branch}" >> "$GITHUB_OUTPUT"
+          echo "upstream_sha=${upstream_sha}" >> "$GITHUB_OUTPUT"
+          git checkout -b "${branch}"
+
+          if git merge --no-edit "upstream/${UPSTREAM_BRANCH}" -m "Merge upstream ${UPSTREAM_REPO}@${upstream_sha}"; then
+            echo "status=merged" >> "$GITHUB_OUTPUT"
+          else
+            git diff --name-only --diff-filter=U > /tmp/conflicts.txt
+            git merge --abort
+            echo "status=conflict" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Report conflicts
+        if: steps.merge.outputs.status == 'conflict'
+        shell: bash
+        run: |
+          set -euo pipefail
+          title="Upstream sync conflict (${{ steps.merge.outputs.upstream_sha }})"
+          {
+            echo "Merging \`${UPSTREAM_REPO}@${{ steps.merge.outputs.upstream_sha }}\` into \`${PRODUCT_BRANCH}\` hit conflicts in:"
+            echo
+            sed 's/^/- `/; s/$/`/' /tmp/conflicts.txt
+            echo
+            echo "Resolve locally:"
+            echo
+            echo '```'
+            echo "git fetch https://github.com/${UPSTREAM_REPO}.git ${UPSTREAM_BRANCH}"
+            echo "git checkout -b ${{ steps.merge.outputs.branch }} origin/${PRODUCT_BRANCH}"
+            echo "git merge FETCH_HEAD"
+            echo '```'
+            echo
+            echo "Then open a pull request into \`${PRODUCT_BRANCH}\` and update UPSTREAM_PATCHES.md if a patch changed."
+          } > /tmp/issue.md
+          gh issue create --title "$title" --body-file /tmp/issue.md
+          echo "::error::Upstream merge conflicts; an issue was opened."
+          exit 1
+
+      - name: Setup Node
+        if: steps.merge.outputs.status == 'merged'
+        uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Checks
+        id: checks
+        if: steps.merge.outputs.status == 'merged'
+        shell: bash
+        run: |
+          set +e
+          results=""
+          failed=0
+          run() {
+            local label="$1"; shift
+            if "$@"; then results+="| ${label} | pass |"$'\n'
+            else results+="| ${label} | FAIL |"$'\n'; failed=1; fi
+          }
+          run "Install" npm ci
+          run "Build extension" npm run build:extension
+          run "Build webview" npm run build:webview
+          run "Type check" npm run check-types
+          run "Lint" npm run lint
+          run "Tests" npm test
+          {
+            echo "| Check | Result |"
+            echo "| --- | --- |"
+            printf '%s' "$results"
+          } > /tmp/checks.md
+          cat /tmp/checks.md >> "$GITHUB_STEP_SUMMARY"
+          echo "failed=${failed}" >> "$GITHUB_OUTPUT"
+
+      - name: Open pull request
+        if: steps.merge.outputs.status == 'merged'
+        shell: bash
+        run: |
+          set -euo pipefail
+          branch="${{ steps.merge.outputs.branch }}"
+          git push origin "${branch}"
+
+          # Close older sync PRs this one supersedes.
+          gh pr list --base "${PRODUCT_BRANCH}" --state open --json number,headRefName \
+            --jq '.[] | select(.headRefName | startswith("sync/upstream-")) | .number' |
+          while read -r n; do
+            gh pr close "$n" --delete-branch --comment "Superseded by ${branch}."
+          done
+
+          {
+            echo "Merges the latest \`${UPSTREAM_REPO}\` \`${UPSTREAM_BRANCH}\` (\`${{ steps.merge.outputs.upstream_sha }}\`) into \`${PRODUCT_BRANCH}\`."
+            echo
+            cat /tmp/checks.md
+            echo
+            if [ "${{ steps.checks.outputs.failed }}" = "1" ]; then
+              echo "**Some checks failed.** Fix them on this branch before merging."
+            else
+              echo "All checks passed. Merge with a merge commit (not squash) so upstream history stays intact."
+            fi
+          } > /tmp/pr.md
+          gh pr create --base "${PRODUCT_BRANCH}" --head "${branch}" \
+            --title "Sync upstream ${{ steps.merge.outputs.upstream_sha }}" --body-file /tmp/pr.md
+
+      - name: Fail if checks failed
+        if: steps.checks.outputs.failed == '1'
+        run: |
+          echo "::error::Checks failed on the upstream merge; see the pull request."
+          exit 1
