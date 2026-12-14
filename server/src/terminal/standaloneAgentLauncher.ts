@@ -7,7 +7,8 @@
  * server/) and takes twelve positional dependencies, so unifying the two would
  * mean rewriting the whole VS Code lifecycle -- out of scope here and a certain
  * conflict with the sibling branches. What IS shared is the thing that matters:
- * both call provider.buildLaunchCommand(), so the launched command is identical.
+ * both call provider.buildLaunchCommand(), so the launched command is identical,
+ * and both follow a /resume typed in the terminal with adoptResumedTranscript().
  * Unifying the hosting is deferred (docs/design/standalone-terminal.md).
  */
 
@@ -15,36 +16,53 @@ import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
 
+import type { Directory } from '../../../core/src/messages.js';
+import { isPcShellId } from '../../../core/src/pcShells.js';
 import type { HookProvider } from '../../../core/src/provider.js';
 import type { PersistedAgent } from '../../../core/src/schemas.js';
 import { restoredAgentInit } from '../agentPersistence.js';
 import type { AgentRuntime } from '../agentRuntime.js';
 import { createAgentState } from '../agentState.js';
 import type { AgentStateStore } from '../agentStateStore.js';
-import { JSONL_POLL_INTERVAL_MS } from '../constants.js';
+import { JSONL_POLL_INTERVAL_MS, RESUME_FALLBACK_POLLS } from '../constants.js';
 import { clearContextUsage } from '../contextUsage.js';
-import { directoryAt } from '../directories.js';
 import { startFileWatching } from '../fileWatcher.js';
-import { directoryNameFor, hostDirectory } from '../hostDirectory.js';
+import { directoryNameFor } from '../hostDirectory.js';
+import { type AgentMcpAccess, officeMcpLaunchExtras } from '../mcp/officeMcp.js';
+import { gistOf } from '../messageShow.js';
 import { assignPaletteIfNeeded } from '../paletteAssigner.js';
+import { adoptResumedTranscript } from '../resumedTranscript.js';
+import { transcriptFileName } from '../transcriptNames.js';
 import type { AgentState } from '../types.js';
+import { retireWorktreesLeftBy } from '../worktreeLeave.js';
+import type { CheckedLaunchAsks } from './launchAsks.js';
 import { inheritedEnv, terminalEnv } from './terminalEnv.js';
 import type { TerminalSession, TerminalSessions } from './terminalSessions.js';
+import { answerTrustPrompt, trustsDirectories } from './trustPrompt.js';
 
 export interface LaunchStandaloneAgentDeps {
   store: AgentStateStore;
   runtime: AgentRuntime;
   ptyManager: TerminalSessions;
   provider: HookProvider;
+  /** The Pixel Office MCP's per-agent access (absent = agents get no MCP). */
+  mcp?: AgentMcpAccess;
 }
 
 export interface LaunchStandaloneAgentOptions {
-  /** Path of the Directory to launch into. Defaults to the server's cwd, which
-   *  is also the Directory standalone contributes as its host entry. */
-  directoryPath?: string;
-  /** Read from the host's persisted permission posture by the caller; never a
-   *  per-launch choice made in the office. */
-  bypassPermissions?: boolean;
+  /** The Directory launched into, as the launch request named it (resolved by
+   *  the caller): the agent's name, its default characters and, through the
+   *  name, its Area seating. Absent = a launch into no Directory, named after
+   *  its folder. Never derived here from the folder the process runs in. */
+  directory?: Directory;
+  /** The folder the process runs in. Defaults to the Directory's path, else
+   *  the server's cwd (also the Directory standalone contributes as its host
+   *  entry). It need not be the Directory's path. */
+  cwd?: string;
+  /** What the launch asks for, checked (launchAsks.ts): its permissions
+   *  (the host's Permission mode, or a mode asked that it allows), Nickname,
+   *  model, first message and seat. Absent = none asked, permissions not skipped. */
+  asks?: CheckedLaunchAsks;
   /** The character picked from the roster (a palette index). Out of range or
    *  absent, the Directory's default characters apply, else a random pick. */
   palette?: number;
@@ -52,6 +70,17 @@ export interface LaunchStandaloneAgentOptions {
    *  id, same transcript (read from its end), and the seat its agent sat in
    *  when that one is free. */
   resume?: { sessionId: string; transcript: string; seatId?: string };
+  /** The Worktree `cwd` is, when the launch made one: its agent wears the
+   *  marker and branch (still named after `directory`). */
+  worktree?: AgentState['worktree'];
+  /** The new session's id, when the caller already chose it (a Worktree
+   *  records the session it was made for). Absent = a fresh UUID. */
+  sessionId?: string;
+  /** Pixel Office MCP tools it may call without a prompt (the tutorial
+   *  agent's read-only ones); only with the MCP given. */
+  preapprovedMcpTools?: readonly string[];
+  /** A plugin folder this session alone loads (the tutorial's onboarding skill). */
+  pluginDir?: string;
   cols?: number;
   rows?: number;
 }
@@ -71,14 +100,11 @@ export function launchStandaloneAgent(
     return null;
   }
 
-  const cwd = options.directoryPath ?? process.cwd();
-  const sessionId = options.resume?.sessionId ?? crypto.randomUUID();
+  const directory = options.directory;
+  const cwd = options.cwd ?? directory?.path ?? process.cwd();
+  const sessionId = options.resume?.sessionId ?? options.sessionId ?? crypto.randomUUID();
 
-  const launch = provider.buildLaunchCommand?.(sessionId, cwd, {
-    bypassPermissions: options.bypassPermissions,
-    resume: options.resume !== undefined,
-  });
-  if (!launch) {
+  if (!provider.buildLaunchCommand) {
     console.error('[Pixel Agents] Terminal: provider.buildLaunchCommand is not implemented');
     return null;
   }
@@ -90,13 +116,27 @@ export function launchStandaloneAgent(
   }
   // A resumed session's transcript is wherever the CLI filed it (under the
   // Directory's resolved path, when it was reached through a symlink).
-  const jsonlFile = options.resume?.transcript ?? path.join(dirs[0], `${sessionId}.jsonl`);
+  const jsonlFile =
+    options.resume?.transcript ??
+    path.join(dirs[0], transcriptFileName(sessionId, provider.sessionFilePattern));
   const projectDir = path.dirname(jsonlFile);
 
   const id = store.nextAgentId.current++;
 
-  // The Directory launched into, if the cwd is one: its name and its default characters.
-  const directory = directoryAt(cwd, [hostDirectory()]);
+  // The Pixel Office MCP, when the user consented: a config file holding a
+  // token minted for this agent alone (the path on the command line, never
+  // the token). Launches and resumes alike.
+  const mcpConfig = deps.mcp?.configFor(id);
+  const launch = provider.buildLaunchCommand(sessionId, cwd, {
+    bypassPermissions: options.asks?.bypassPermissions,
+    resume: options.resume !== undefined,
+    mcpConfig,
+    permissionMode: options.asks?.permissionMode,
+    model: options.asks?.model,
+    prompt: options.asks?.firstMessage,
+    ...officeMcpLaunchExtras(mcpConfig, options.preapprovedMcpTools, options.pluginDir),
+  });
+
   const agent = createAgentState({
     id,
     sessionId,
@@ -110,10 +150,24 @@ export function launchStandaloneAgent(
     // Directory it was launched into, as the user named it — so an entry called
     // "Side Project" labels its agents that, not "side-project", and the Areas
     // it was assigned in the modal actually match. Falls back to the basename
-    // for a cwd that is no Directory at all.
+    // for a launch into no Directory at all.
     directoryName: directory?.name ?? directoryNameFor(cwd),
     providerId: provider.id,
-    seatId: options.resume?.seatId,
+    seatId: options.asks?.seatId ?? options.resume?.seatId,
+    worktree: options.worktree,
+    nickname: options.asks?.nickname,
+    ...(options.asks?.launchedBy !== undefined
+      ? {
+          launchedBy: {
+            id: options.asks.launchedBy.id,
+            ...(options.asks.launchedBy.gist !== undefined
+              ? { gist: gistOf(options.asks.launchedBy.gist) }
+              : {}),
+          },
+        }
+      : {}),
+    // Where its session runs: a hook naming this folder is no move.
+    cwd,
   });
   if (options.resume) {
     // Its history is the past: replaying it would resurrect finished tools.
@@ -143,13 +197,23 @@ export function launchStandaloneAgent(
       rows: options.rows,
     });
   } catch (err) {
-    // Roll the id back so a failed spawn doesn't burn an agent id.
+    // Roll the id back so a failed spawn doesn't burn an agent id, and take
+    // back the token no agent will ever use.
+    deps.mcp?.revoke(id);
     store.nextAgentId.current--;
     console.error(`[Pixel Agents] Terminal: spawn failed: ${String(err)}`);
     return null;
   }
 
   admitTerminalAgent(deps, agent, session);
+  // --trust-directories: the CLI's trust question, should this folder raise it, is answered for the user.
+  if (trustsDirectories()) {
+    void answerTrustPrompt(session, provider, () => ptyManager.get(id) === session).then(
+      (answered) => {
+        if (answered) console.log(`[Pixel Agents] Terminal: trusted ${cwd} for agent ${id}`);
+      },
+    );
+  }
   // A fresh session starts with an empty context: a full gauge from the spawn on.
   // A resumed one keeps its gauge, read from its transcript.
   if (!options.resume) clearContextUsage(id, store);
@@ -180,6 +244,8 @@ export function reattachTerminalAgents(deps: LaunchStandaloneAgentDeps): number[
 
   for (const session of ptyManager.survivors()) {
     const id = session.agentId;
+    // A PC shell's terminal, not an agent's: its own id space, never an agent id.
+    if (isPcShellId(id)) continue;
     // Never hand a new launch an id a live terminal still holds.
     if (id >= store.nextAgentId.current) store.nextAgentId.current = id + 1;
     if (store.has(id)) continue;
@@ -272,6 +338,10 @@ function admitTerminalAgent(
       runtime.unregisterAgent(agent.sessionId);
       runtime.closeAgent(id);
     }
+    // Its process is gone (however it left: the card's x, /exit, the
+    // terminal ending): the leave rules apply once no other agent runs in
+    // its Worktree. In the background — closing never waits on git.
+    void retireWorktreesLeftBy(store, agent);
   });
 
   startJsonlPoll(deps, id, agent);
@@ -281,23 +351,40 @@ function admitTerminalAgent(
  * Wait for the session's JSONL to appear, then start watching it.
  *
  * Hooks (the default) already route by sessionId, so this is what backfills tool
- * content and keeps hooks-off standalone working at all. Unlike the VS Code
- * path this does NOT implement /resume reassignment: a launch either names a
- * fresh --session-id or --resume's an existing one, so the transcript is
- * known up front either way.
+ * content and keeps hooks-off working at all. A launch names its transcript up
+ * front (a fresh --session-id, or the --resume'd one), but the user can still
+ * `/resume` another conversation in the terminal before the first one writes
+ * anything: past `RESUME_FALLBACK_POLLS` with the expected file still missing,
+ * the agent is moved to the newest transcript in its project dir that appeared
+ * after the launch and no other agent reads.
  */
 function startJsonlPoll(deps: LaunchStandaloneAgentDeps, id: number, agent: AgentState): void {
   const { store, runtime } = deps;
+  const launchedAt = Date.now();
   let pollCount = 0;
 
   const timer = setInterval(() => {
     pollCount++;
     try {
       if (!fs.existsSync(agent.jsonlFile)) {
-        if (pollCount === 10) {
+        if (pollCount === RESUME_FALLBACK_POLLS) {
           console.warn(
-            `[Pixel Agents] Terminal: Agent ${id} - JSONL not found after 10s. Expected: ${agent.jsonlFile}`,
+            `[Pixel Agents] Terminal: Agent ${id} - JSONL not found after ${(RESUME_FALLBACK_POLLS * JSONL_POLL_INTERVAL_MS) / 1000}s. Expected: ${agent.jsonlFile}`,
           );
+        } else if (pollCount > RESUME_FALLBACK_POLLS && store.has(id)) {
+          adoptResumedTranscript({
+            id,
+            store,
+            projectDir: agent.projectDir,
+            since: launchedAt,
+            sessionFilePattern: deps.provider.sessionFilePattern,
+            timers: runtime,
+            persist: () => store.persist(),
+            stopPolling: () => {
+              clearInterval(timer);
+              runtime.jsonlPollTimers.delete(id);
+            },
+          });
         }
         return;
       }

@@ -3,11 +3,19 @@ import { PERMISSION_TIMER_DELAY_MS } from './constants.js';
 import { hasPromotedBackgroundAgent } from './teamUtils.js';
 import type { AgentState } from './types.js';
 
+/**
+ * Drops the agent's foreground activity (background agents are kept and
+ * re-sent) and says what its turn is now. `starts`: a prompt was read, a turn
+ * begins. `over`: the session itself was replaced (/clear, /resume), which
+ * starts no turn: an agent at rest stays as the offices know it, and one that
+ * was mid-turn is done.
+ */
 export function clearAgentActivity(
   agent: AgentState | undefined,
   agentId: number,
   agents: AgentStateStore,
   permissionTimers: Map<number, ReturnType<typeof setTimeout>>,
+  turn: 'starts' | 'over' = 'starts',
 ): void {
   if (!agent) return;
 
@@ -31,8 +39,6 @@ export function clearAgentActivity(
     agent.activeSubagentToolNames.clear();
   }
 
-  agent.isWaiting = false;
-  agent.turnActive = true;
   agent.permissionSent = false;
   cancelPermissionTimer(agentId, permissionTimers);
   agents.broadcast({ type: 'agentToolsClear', id: agentId });
@@ -56,7 +62,12 @@ export function clearAgentActivity(
       });
     }
   }
-  agents.broadcast({ type: 'agentStatus', id: agentId, status: 'active' });
+  if (turn === 'starts') {
+    agents.setAgentStatus(agentId, { active: true });
+  } else if (agent.turnStatus === 'active' || agent.awaitingAnswer) {
+    // Active, or waiting on an answer (mid-turn too): the turn ends here.
+    agents.setAgentStatus(agentId, { active: false, awaitingInput: false });
+  }
 }
 
 export function cancelWaitingTimer(
@@ -79,19 +90,9 @@ export function startWaitingTimer(
   cancelWaitingTimer(agentId, waitingTimers);
   const timer = setTimeout(() => {
     waitingTimers.delete(agentId);
-    const agent = agents.get(agentId);
-    if (agent) {
-      agent.isWaiting = true;
-      agent.turnActive = false;
-    }
-    agents.broadcast({
-      type: 'agentStatus',
-      id: agentId,
-      status: 'waiting',
-      // Heuristic text-idle timer: the turn ended without a clear idle signal,
-      // so this is "Done", not "Waiting for input".
-      awaitingInput: false,
-    });
+    // Heuristic text-idle timer: the turn ended without a clear idle signal,
+    // so this is "Done", not "Waiting for input".
+    agents.setAgentStatus(agentId, { active: false, awaitingInput: false });
   }, delayMs);
   waitingTimers.set(agentId, timer);
 }

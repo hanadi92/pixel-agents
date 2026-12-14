@@ -20,7 +20,7 @@ import type { AgentState } from './types.js';
  */
 let externalCount = 0;
 
-/** Set after external asset directories are scanned for character sprites. */
+/** Set after the external assets are scanned for character sprites. */
 export function setExternalCharacterCount(count: number): void {
   externalCount = Math.max(0, Math.floor(count));
 }
@@ -34,7 +34,8 @@ export function getPaletteCount(): number {
  *  launches when another agent needs a character (see pickRandomPalette). */
 function directoryDefaults(): Set<number> {
   const reserved = new Set<number>();
-  for (const directory of readConfig().directories) {
+  const cfg = readConfig();
+  for (const directory of [...cfg.directories, ...(cfg.hostDirectoryDefaults ?? [])]) {
     for (const palette of directory.characters ?? []) reserved.add(palette);
   }
   return reserved;
